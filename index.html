@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
-    <title>🏦 Banco Familiar | Validación de padres para movimientos</title>
+    <title>🏦 Banco Familiar | Validación parental + Guardado automático</title>
     <style>
         * {
             margin: 0;
@@ -295,6 +295,21 @@
             font-weight: bold;
         }
 
+        .save-indicator {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            background: #2e7d32;
+            color: white;
+            padding: 6px 12px;
+            border-radius: 50px;
+            font-size: 0.7rem;
+            opacity: 0;
+            transition: opacity 0.3s;
+            pointer-events: none;
+            z-index: 1000;
+        }
+
         footer {
             text-align: center;
             padding: 15px;
@@ -313,51 +328,105 @@
 <div class="app-container">
     <div class="banco-header">
         <h1>🏦 Banco Familiar con Validación 👪 <span>Diego & Hernán</span></h1>
-        <div class="tagline">💰 Cada movimiento requiere aprobación de los padres 💰</div>
+        <div class="tagline">💰 Depósitos, retiros y transferencias requieren aprobación parental | Los datos se guardan automáticamente 💰</div>
     </div>
     <div class="main-panel" id="dynamicPanel"></div>
-    <footer>🌟 Los depósitos y retiros son revisados por el administrador. Solo se confirma el saldo tras la validación.</footer>
+    <footer>🌟 Los datos se guardan en tu navegador. Al cerrar y volver a abrir, todo se conserva (saldos, movimientos pendientes).</footer>
 </div>
+<div id="saveIndicator" class="save-indicator">💾 Datos guardados</div>
 
 <script>
     // ==================================================
-    // MODELO DE DATOS: Usuarios + Solicitudes pendientes
+    // MODELO DE DATOS CON PERSISTENCIA (localStorage)
     // ==================================================
-    // Moneda: Euros (€)
-    const usuariosBase = [
+    // Claves de almacenamiento
+    const STORAGE_USERS = "banco_usuarios";
+    const STORAGE_SOLICITUDES = "banco_solicitudes";
+    const STORAGE_NEXT_ID = "banco_next_solicitud_id";
+
+    // Datos base por defecto (primer uso)
+    const DEFAULT_USUARIOS = [
         { id: 1, nombre: "Diego",   password: "diegoAhorro2025", saldoReal: 150.00, tipo: "user" },
         { id: 2, nombre: "Hernán",  password: "hernan123Banco",  saldoReal: 98.50,  tipo: "user" },
         { id: 99, nombre: "Administrador", password: "adminSeguro789", saldoReal: 0, tipo: "admin" }
     ];
 
-    // Estructura de solicitud pendiente
-    // { id, userId, nombreUsuario, tipoMovimiento, monto, estado: "pendiente", fecha }
+    // Variables globales del estado en memoria
+    let usuarios = [];
     let solicitudesPendientes = [];
     let nextSolicitudId = 1;
+    let sesionActiva = null;      // usuario logueado
 
-    // Estado de sesión y copia mutable de usuarios
-    let sesionActiva = null;
-    let usuarios = [];
-
-    function inicializarUsuarios() {
-        usuarios = usuariosBase.map(u => ({ ...u, saldoReal: u.saldoReal }));
+    // ========== FUNCIONES DE PERSISTENCIA ==========
+    function guardarTodo() {
+        try {
+            localStorage.setItem(STORAGE_USERS, JSON.stringify(usuarios));
+            localStorage.setItem(STORAGE_SOLICITUDES, JSON.stringify(solicitudesPendientes));
+            localStorage.setItem(STORAGE_NEXT_ID, nextSolicitudId.toString());
+            // Mostrar indicador visual
+            const indicator = document.getElementById('saveIndicator');
+            if (indicator) {
+                indicator.style.opacity = '1';
+                setTimeout(() => { indicator.style.opacity = '0'; }, 1500);
+            }
+        } catch(e) { console.warn("Error guardando:", e); }
     }
-    inicializarUsuarios();
 
-    // Helpers
+    function cargarDatos() {
+        // Cargar usuarios
+        const storedUsers = localStorage.getItem(STORAGE_USERS);
+        if (storedUsers) {
+            usuarios = JSON.parse(storedUsers);
+        } else {
+            usuarios = JSON.parse(JSON.stringify(DEFAULT_USUARIOS));
+        }
+        
+        // Cargar solicitudes pendientes (solo las que no han sido aprobadas/rechazadas)
+        const storedSols = localStorage.getItem(STORAGE_SOLICITUDES);
+        if (storedSols) {
+            solicitudesPendientes = JSON.parse(storedSols);
+        } else {
+            solicitudesPendientes = [];
+        }
+        
+        // Cargar next ID
+        const storedNextId = localStorage.getItem(STORAGE_NEXT_ID);
+        if (storedNextId) {
+            nextSolicitudId = parseInt(storedNextId);
+        } else {
+            nextSolicitudId = 1;
+        }
+        
+        // Asegurar que existan los usuarios por defecto si faltan (migración)
+        for (let def of DEFAULT_USUARIOS) {
+            if (!usuarios.find(u => u.id === def.id)) {
+                usuarios.push({ ...def });
+            }
+        }
+        // Ordenar por id
+        usuarios.sort((a,b) => a.id - b.id);
+    }
+
+    // Guardado automático después de cada operación que modifique datos
+    function autoGuardar() {
+        guardarTodo();
+    }
+
+    // ========== HELPERS ==========
     function actualizarUsuarioEnArray(usuarioActualizado) {
         const idx = usuarios.findIndex(u => u.id === usuarioActualizado.id);
         if (idx !== -1) usuarios[idx] = usuarioActualizado;
         if (sesionActiva && sesionActiva.id === usuarioActualizado.id && sesionActiva.tipo !== 'admin') {
             sesionActiva = { ...usuarioActualizado };
         }
+        autoGuardar();
     }
 
     function obtenerUsuarioPorId(id) {
         return usuarios.find(u => u.id === id);
     }
 
-    // Login
+    // ========== LOGIN/LOGOUT ==========
     function login(nombreUsuario, password) {
         const usuario = usuarios.find(u => u.nombre.toLowerCase() === nombreUsuario.toLowerCase() && u.password === password);
         if (usuario) {
@@ -371,65 +440,55 @@
         sesionActiva = null;
     }
 
-    // ========== SOLICITUDES DE NIÑOS (siempre pendientes) ==========
-    function crearSolicitud(userId, nombreUsuario, tipoMovimiento, monto) {
+    // ========== SOLICITUDES DE NIÑOS ==========
+    function crearSolicitud(userId, nombreUsuario, tipoMovimiento, monto, extraData = null) {
         const nueva = {
             id: nextSolicitudId++,
             userId: userId,
             nombreUsuario: nombreUsuario,
-            tipoMovimiento: tipoMovimiento, // "deposito" o "retiro"
+            tipoMovimiento: tipoMovimiento,
             monto: monto,
             estado: "pendiente",
-            fecha: new Date().toLocaleString()
+            fecha: new Date().toLocaleString(),
+            ...extraData
         };
         solicitudesPendientes.push(nueva);
+        autoGuardar();
         return nueva;
     }
 
-    // Niño solicita depósito (no afecta saldo real hasta aprobación)
     function solicitarDeposito(monto) {
         if (!sesionActiva || sesionActiva.tipo === 'admin') return { exito: false, mensaje: "Solo niños pueden solicitar" };
         if (monto <= 0 || isNaN(monto)) return { exito: false, mensaje: "❌ El monto debe ser mayor a 0 €" };
         if (monto > 500) return { exito: false, mensaje: "❌ Los depósitos no pueden superar 500€ por solicitud (habla con tus padres)" };
         crearSolicitud(sesionActiva.id, sesionActiva.nombre, "deposito", monto);
-        return { exito: true, mensaje: `📨 Solicitud de depósito de ${monto}€ enviada. Espera la autorización del administrador.` };
+        return { exito: true, mensaje: `📨 Solicitud de depósito de ${monto.toFixed(2)}€ enviada. Espera la autorización del administrador.` };
     }
 
-    // Niño solicita retiro
     function solicitarRetiro(monto) {
         if (!sesionActiva || sesionActiva.tipo === 'admin') return { exito: false, mensaje: "Acción no permitida" };
         if (monto <= 0 || isNaN(monto)) return { exito: false, mensaje: "❌ Monto inválido" };
-        if (monto > sesionActiva.saldoReal) return { exito: false, mensaje: `❌ Saldo insuficiente. Tienes ${sesionActiva.saldoReal}€.` };
+        if (monto > sesionActiva.saldoReal) return { exito: false, mensaje: `❌ Saldo insuficiente. Tienes ${sesionActiva.saldoReal.toFixed(2)}€.` };
         if (monto > 200) return { exito: false, mensaje: "❌ Los retiros máximos por solicitud son 200€ (consulta a tus padres)" };
         crearSolicitud(sesionActiva.id, sesionActiva.nombre, "retiro", monto);
-        return { exito: true, mensaje: `📨 Solicitud de retiro de ${monto}€ enviada. El administrador debe validarla.` };
+        return { exito: true, mensaje: `📨 Solicitud de retiro de ${monto.toFixed(2)}€ enviada. El administrador debe validarla.` };
     }
 
-    // Transferencia entre niños: también requiere validación del admin (por simplicidad)
     function solicitarTransferencia(monto, destinatarioNombre) {
         if (!sesionActiva || sesionActiva.tipo === 'admin') return { exito: false, mensaje: "Solo niños" };
         if (monto <= 0 || isNaN(monto)) return { exito: false, mensaje: "Monto debe ser positivo" };
-        if (monto > sesionActiva.saldoReal) return { exito: false, mensaje: `Saldo insuficiente. Tienes ${sesionActiva.saldoReal}€` };
+        if (monto > sesionActiva.saldoReal) return { exito: false, mensaje: `Saldo insuficiente. Tienes ${sesionActiva.saldoReal.toFixed(2)}€` };
         const destinatario = usuarios.find(u => u.nombre.toLowerCase() === destinatarioNombre.toLowerCase() && u.tipo === 'user');
         if (!destinatario) return { exito: false, mensaje: `❌ Solo puedes transferir a Diego o Hernán.` };
         if (destinatario.id === sesionActiva.id) return { exito: false, mensaje: "No a ti mismo" };
-        // Guardar solicitud especial con datos de transferencia
-        const nuevaSolicitud = {
-            id: nextSolicitudId++,
-            userId: sesionActiva.id,
-            nombreUsuario: sesionActiva.nombre,
-            tipoMovimiento: "transferencia",
-            monto: monto,
+        crearSolicitud(sesionActiva.id, sesionActiva.nombre, "transferencia", monto, {
             destinatarioId: destinatario.id,
-            destinatarioNombre: destinatario.nombre,
-            estado: "pendiente",
-            fecha: new Date().toLocaleString()
-        };
-        solicitudesPendientes.push(nuevaSolicitud);
-        return { exito: true, mensaje: `📨 Solicitud de transferencia de ${monto}€ a ${destinatario.nombre} enviada. Pendiente de aprobación.` };
+            destinatarioNombre: destinatario.nombre
+        });
+        return { exito: true, mensaje: `📨 Solicitud de transferencia de ${monto.toFixed(2)}€ a ${destinatario.nombre} enviada. Pendiente de aprobación.` };
     }
 
-    // ========== ADMIN: APROBAR / RECHAZAR SOLICITUDES ==========
+    // ========== ADMIN: APROBAR / RECHAZAR ==========
     function aprobarSolicitud(solicitudId) {
         if (!sesionActiva || sesionActiva.tipo !== 'admin') return { exito: false, mensaje: "Solo administrador" };
         const solicitud = solicitudesPendientes.find(s => s.id === solicitudId && s.estado === "pendiente");
@@ -443,28 +502,33 @@
             const usuarioActualizado = { ...usuarioOrigen, saldoReal: nuevoSaldo };
             actualizarUsuarioEnArray(usuarioActualizado);
             solicitud.estado = "aprobada";
-            return { exito: true, mensaje: `✅ Depósito de ${solicitud.monto}€ aprobado para ${usuarioOrigen.nombre}. Saldo actual: ${nuevoSaldo}€` };
+            autoGuardar();
+            return { exito: true, mensaje: `✅ Depósito de ${solicitud.monto.toFixed(2)}€ aprobado para ${usuarioOrigen.nombre}. Saldo actual: ${nuevoSaldo.toFixed(2)}€` };
         }
         else if (solicitud.tipoMovimiento === "retiro") {
             if (usuarioOrigen.saldoReal < solicitud.monto) {
                 solicitud.estado = "rechazada";
-                return { exito: false, mensaje: `❌ Rechazado: saldo insuficiente de ${usuarioOrigen.nombre} (${usuarioOrigen.saldoReal}€).` };
+                autoGuardar();
+                return { exito: false, mensaje: `❌ Rechazado: saldo insuficiente de ${usuarioOrigen.nombre} (${usuarioOrigen.saldoReal.toFixed(2)}€).` };
             }
             const nuevoSaldo = usuarioOrigen.saldoReal - solicitud.monto;
             const usuarioActualizado = { ...usuarioOrigen, saldoReal: nuevoSaldo };
             actualizarUsuarioEnArray(usuarioActualizado);
             solicitud.estado = "aprobada";
-            return { exito: true, mensaje: `✅ Retiro de ${solicitud.monto}€ aprobado para ${usuarioOrigen.nombre}. Nuevo saldo: ${nuevoSaldo}€` };
+            autoGuardar();
+            return { exito: true, mensaje: `✅ Retiro de ${solicitud.monto.toFixed(2)}€ aprobado para ${usuarioOrigen.nombre}. Nuevo saldo: ${nuevoSaldo.toFixed(2)}€` };
         }
         else if (solicitud.tipoMovimiento === "transferencia") {
             const destinatario = usuarios.find(u => u.id === solicitud.destinatarioId);
             if (!destinatario) {
                 solicitud.estado = "rechazada";
+                autoGuardar();
                 return { exito: false, mensaje: "Destinatario no existe" };
             }
             if (usuarioOrigen.saldoReal < solicitud.monto) {
                 solicitud.estado = "rechazada";
-                return { exito: false, mensaje: `❌ Transferencia rechazada: ${usuarioOrigen.nombre} tiene saldo insuficiente (${usuarioOrigen.saldoReal}€).` };
+                autoGuardar();
+                return { exito: false, mensaje: `❌ Transferencia rechazada: ${usuarioOrigen.nombre} tiene saldo insuficiente (${usuarioOrigen.saldoReal.toFixed(2)}€).` };
             }
             const nuevoSaldoOrigen = usuarioOrigen.saldoReal - solicitud.monto;
             const nuevoSaldoDestino = destinatario.saldoReal + solicitud.monto;
@@ -473,7 +537,8 @@
             actualizarUsuarioEnArray(origenAct);
             actualizarUsuarioEnArray(destinoAct);
             solicitud.estado = "aprobada";
-            return { exito: true, mensaje: `✨ Transferencia de ${solicitud.monto}€ de ${usuarioOrigen.nombre} a ${destinatario.nombre} aprobada.` };
+            autoGuardar();
+            return { exito: true, mensaje: `✨ Transferencia de ${solicitud.monto.toFixed(2)}€ de ${usuarioOrigen.nombre} a ${destinatario.nombre} aprobada.` };
         }
         return { exito: false, mensaje: "Tipo inválido" };
     }
@@ -483,10 +548,11 @@
         const solicitud = solicitudesPendientes.find(s => s.id === solicitudId && s.estado === "pendiente");
         if (!solicitud) return { exito: false, mensaje: "Solicitud no encontrada" };
         solicitud.estado = "rechazada";
+        autoGuardar();
         return { exito: true, mensaje: `❌ Solicitud #${solicitudId} rechazada. El niño deberá intentarlo de nuevo.` };
     }
 
-    // Admin: ajuste directo de saldo (sin validación, es poder parental)
+    // Admin: ajuste directo de saldo (sin validación)
     function adminAjustarSaldo(userId, montoAjuste) {
         if (!sesionActiva || sesionActiva.tipo !== 'admin') return { exito: false, mensaje: "Solo admin" };
         const usuarioTarget = usuarios.find(u => u.id === userId && u.tipo === 'user');
@@ -496,10 +562,11 @@
         if (nuevoSaldo < 0) return { exito: false, mensaje: "El saldo no puede ser negativo" };
         const usuarioActualizado = { ...usuarioTarget, saldoReal: nuevoSaldo };
         actualizarUsuarioEnArray(usuarioActualizado);
-        return { exito: true, mensaje: `👑 Ajuste parental: ${montoAjuste >=0 ? "+" : ""}${montoAjuste}€ para ${usuarioTarget.nombre}. Saldo actual: ${nuevoSaldo}€` };
+        autoGuardar();
+        return { exito: true, mensaje: `👑 Ajuste parental: ${montoAjuste >=0 ? "+" : ""}${montoAjuste.toFixed(2)}€ para ${usuarioTarget.nombre}. Saldo actual: ${nuevoSaldo.toFixed(2)}€` };
     }
 
-    // ========== RENDERIZADO ==========
+    // ========== RENDERIZADO (UI) ==========
     const panel = document.getElementById('dynamicPanel');
     function mostrarMensaje(texto, tipo) {
         const msgDiv = document.createElement('div');
@@ -529,14 +596,14 @@
     function renderLogin() {
         panel.innerHTML = `
             <div class="login-section">
-                <div style="text-align:center; margin-bottom:16px;">🧸 <strong>Banco con supervisión parental</strong><br><small>Cada movimiento requiere validación</small></div>
+                <div style="text-align:center; margin-bottom:16px;">🧸 <strong>Banco con supervisión parental</strong><br><small>Cada movimiento requiere validación y los datos se guardan automáticamente</small></div>
                 <div class="form-row">
                     <div class="input-group"><label>👤 Nombre</label><input type="text" id="loginUser" placeholder="Diego, Hernán o Administrador"></div>
                     <div class="input-group"><label>🔒 Contraseña</label><input type="password" id="loginPass" placeholder="Tu clave"></div>
                     <button id="btnLogin">🔑 Entrar</button>
                 </div>
                 <div class="messages-area"></div>
-                <div class="password-hint-card">⚠️ Solo el administrador puede ver las contraseñas de los niños. Cada movimiento (depósito/retiro/transferencia) necesita aprobación de los padres.</div>
+                <div class="password-hint-card">⚠️ Solo el administrador puede ver las contraseñas de los niños. Cada movimiento necesita aprobación parental. ¡Los datos persisten al cerrar el navegador!</div>
             </div>
         `;
         document.getElementById('btnLogin').addEventListener('click', () => {
@@ -592,7 +659,7 @@
         const usuariosNormales = usuarios.filter(u => u.tipo === 'user');
         const pendientes = solicitudesPendientes.filter(s => s.estado === "pendiente");
         panel.innerHTML = `
-            <div class="welcome-card"><div><h2>👑 Administrador (Padres)</h2><p>Validar movimientos y gestionar cuentas</p></div></div>
+            <div class="welcome-card"><div><h2>👑 Administrador (Padres)</h2><p>Validar movimientos y gestionar cuentas - Datos persistentes</p></div></div>
             <div class="pendientes-section"><h3>⏳ Solicitudes pendientes de validación</h3>${pendientes.length === 0 ? "<p>✅ No hay movimientos pendientes</p>" : `
                 <table><thead><tr><th>Fecha</th><th>Niño</th><th>Tipo</th><th>Monto</th><th>Destino (si transferencia)</th><th>Acciones</th></tr></thead><tbody>
                 ${pendientes.map(s => `<tr>
@@ -606,11 +673,12 @@
             `}</div>
             <div class="admin-section"><h3>📋 Cuentas y contraseñas</h3><div class="admin-table"><table><thead><tr><th>Nombre</th><th>Saldo real (€)</th><th>Contraseña (secreta)</th><th>Ajuste directo</th></tr></thead><tbody>
                 ${usuariosNormales.map(u => `<tr>
-                    <td><strong>${u.nombre}</strong></td><td>${u.saldoReal.toFixed(2)} €</td><td style="background:#fff5e6;">🔑 ${u.password}</td>
+                    <td><strong>${u.nombre}</strong></td><td>${u.saldoReal.toFixed(2)} €</td>
+                    <td style="background:#fff5e6;">🔑 ${u.password}</td>
                     <td><input type="number" id="ajuste-${u.id}" placeholder="+/- euros" step="0.01" style="width:100px;"> <button class="small-btn ajuste-btn" data-id="${u.id}">Aplicar</button></td>
                 </tr>`).join('')}
             </tbody></table></div>
-            <div class="password-hint-card"><p>🔐 <strong>Claves de niños (solo visibles aquí):</strong><br>⭐ Diego: ${usuarios.find(u=>u.nombre==="Diego").password}<br>⭐ Hernán: ${usuarios.find(u=>u.nombre==="Hernán").password}<br>🔒 Admin: adminSeguro789</p><p>💡 Los movimientos de los niños siempre requieren tu aprobación. El saldo real solo cambia tras autorización.</p></div>
+            <div class="password-hint-card"><p>🔐 <strong>Claves de niños (solo visibles aquí):</strong><br>⭐ Diego: ${usuarios.find(u=>u.nombre==="Diego").password}<br>⭐ Hernán: ${usuarios.find(u=>u.nombre==="Hernán").password}<br>🔒 Admin: adminSeguro789</p><p>💡 Los movimientos requieren tu aprobación. Los datos se guardan automáticamente en el navegador.</p></div>
             <div class="messages-area"></div>
             <div style="margin-top:20px; text-align:right;"><button id="adminLogoutBtn" class="logout-btn">Cerrar sesión admin</button></div>
         `;
@@ -625,6 +693,9 @@
         });
         document.getElementById('adminLogoutBtn').addEventListener('click', () => { logout(); render(); });
     }
+
+    // Inicializar: cargar datos desde localStorage y empezar
+    cargarDatos();
     render();
 </script>
 </body>
